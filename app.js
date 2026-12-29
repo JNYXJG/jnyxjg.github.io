@@ -26,8 +26,8 @@
     { key: 'has_medical_report', label: '是否有体检报告', type: 'bool' },
     { key: 'smoking', label: '是否吸烟', type: 'bool' },
     { key: 'drinking', label: '是否饮酒', type: 'bool' },
-    { key: 'accept_relocate', label: '是否接受去其他城市', type: 'bool' },
-    { key: 'accept_abroad', label: '是否接受出国', type: 'bool' },
+    { key: 'accept_relocate', label: '是否接受去其他城市', type: 'select', options: ['接受', '不接受', '可商议'] },
+    { key: 'accept_abroad', label: '是否接受出国', type: 'select', options: ['接受', '不接受', '可商议'] },
     { key: 'note', label: '备注', type: 'textarea', full: true }
   ];
 
