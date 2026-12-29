@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>jnyxjg · 模特资料管理</title>
+<meta name="description" content="jnyxjg 模特资料管理系统，账号登录后浏览与筛选模特资料。" />
+<link rel="icon" href="favicon.svg" type="image/svg+xml" />
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+
+<!-- ================= 登录 ================= -->
+<div id="login-view" class="login-wrap">
+  <div class="login-card">
+    <div class="brand">
+      <div class="brand-mark">J</div>
+      <div class="brand-text">
+        <div class="brand-name">jnyxjg</div>
+        <div class="brand-sub">模特资料管理</div>
+      </div>
+    </div>
+    <form id="login-form" class="login-form" autocomplete="on">
+      <label>邮箱<input id="login-email" type="email" required autocomplete="username" placeholder="you@example.com" /></label>
+      <label>密码<input id="login-password" type="password" required autocomplete="current-password" placeholder="至少 6 位" /></label>
+      <button id="login-submit" type="submit" class="btn primary block">登录</button>
+      <button id="signup-btn" type="button" class="btn ghost block">没有账号？注册访客账号</button>
+    </form>
+    <div id="login-msg" class="login-msg"></div>
+    <div class="login-tip">资料仅对已开通账号开放，未开通账号登录后看不到任何内容。</div>
+  </div>
+</div>
+
+<!-- ================= 主应用 ================= -->
+<div id="app-view" class="app hidden">
+  <aside class="sidebar">
+    <div class="brand small">
+      <div class="brand-mark">J</div>
+      <div class="brand-text">
+        <div class="brand-name">jnyxjg</div>
+        <div class="brand-sub">模特资料管理</div>
+      </div>
+    </div>
+    <nav class="nav">
+      <button class="nav-item active" data-view="list">资料库</button>
+      <button class="nav-item admin-only" data-view="fields">字段管理</button>
+      <button class="nav-item admin-only" data-view="accounts">账号管理</button>
+    </nav>
+    <div class="side-foot">
+      <div id="who" class="who"></div>
+      <button id="pwd-btn" class="btn ghost small block">修改密码</button>
+      <button id="logout-btn" class="btn ghost small block">退出登录</button>
+      <div class="foot-brand">jnyxjg · 模特资料管理</div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <!-- 资料库 -->
+    <section id="view-list">
+      <header class="topbar">
+        <input id="search" class="search" type="search" placeholder="搜索 姓名 / 编号 / 籍贯 / 现居地 / 备注" />
+        <div class="topbar-actions">
+          <select id="sort" class="select">
+            <option value="updated_desc">最近更新</option>
+            <option value="height_asc">身高 低→高</option>
+            <option value="height_desc">身高 高→低</option>
+            <option value="weight_asc">体重 轻→重</option>
+            <option value="weight_desc">体重 重→轻</option>
+          </select>
+          <div class="seg">
+            <button class="seg-btn active" data-viewmode="card">卡片</button>
+            <button class="seg-btn" data-viewmode="table">表格</button>
+          </div>
+          <button id="toggle-filter" class="btn ghost">筛选 <span id="filter-badge" class="badge hidden"></span></button>
+          <button id="export-btn" class="btn ghost admin-only">导出</button>
+          <button id="add-btn" class="btn primary admin-only">+ 新增资料</button>
+        </div>
+      </header>
+
+      <div id="filter-panel" class="filter-panel hidden"></div>
+
+      <div class="toolbar">
+        <div id="chips" class="chips"></div>
+        <div class="result-count"><span id="count">0</span> 条资料</div>
+      </div>
+
+      <div id="grid" class="grid"></div>
+      <div id="table-wrap" class="table-wrap hidden"></div>
+      <div id="empty" class="empty hidden">没有符合条件的资料</div>
+    </section>
+
+    <!-- 字段管理 -->
+    <section id="view-fields" class="hidden">
+      <header class="page-head">
+        <h2>字段管理</h2>
+        <p class="muted">自定义字段会立即出现在新增/编辑表单和筛选面板中，删除后对应数据一并清理。</p>
+      </header>
+      <div class="card">
+        <form id="field-form" class="field-form">
+          <div class="fr">
+            <label>字段名称<input id="f-label" required placeholder="例如：语言能力" /></label>
+            <label>字段类型
+              <select id="f-type">
+                <option value="text">单行文本</option>
+                <option value="textarea">多行文本</option>
+                <option value="number">数字</option>
+                <option value="select">单选</option>
+                <option value="multiselect">多选</option>
+                <option value="boolean">是 / 否</option>
+                <option value="date">日期</option>
+              </select>
+            </label>
+          </div>
+          <label id="f-options-wrap" class="hidden">选项（用逗号分隔）<input id="f-options" placeholder="普通话, 英语, 粤语" /></label>
+          <div class="fr">
+            <label class="inline"><input id="f-required" type="checkbox" /> 必填</label>
+            <label class="inline"><input id="f-list" type="checkbox" checked /> 在列表显示</label>
+          </div>
+          <button class="btn primary" type="submit">添加字段</button>
+        </form>
+      </div>
+      <div id="fields-list" class="list-block"></div>
+    </section>
+
+    <!-- 账号管理 -->
+    <section id="view-accounts" class="hidden">
+      <header class="page-head">
+        <h2>账号管理</h2>
+        <p class="muted">只有「管理员」能新增修改资料；「浏览者」只能看；「未开通」看不到任何资料。</p>
+      </header>
+      <div id="accounts-list" class="list-block"></div>
+    </section>
+  </main>
+</div>
+
+<!-- ================= 详情抽屉 ================= -->
+<div id="drawer-mask" class="mask hidden"></div>
+<aside id="drawer" class="drawer hidden">
+  <div class="drawer-head">
+    <div id="d-title" class="drawer-title"></div>
+    <button id="drawer-close" class="icon-btn">✕</button>
+  </div>
+  <div id="drawer-body" class="drawer-body"></div>
+</aside>
+
+<!-- ================= 编辑表单弹窗 ================= -->
+<div id="modal-mask" class="mask hidden"></div>
+<div id="modal" class="modal hidden">
+  <div class="modal-head">
+    <h3 id="modal-title">新增资料</h3>
+    <button id="modal-close" class="icon-btn">✕</button>
+  </div>
+  <form id="model-form" class="modal-body">
+    <div id="form-fields" class="form-grid"></div>
+    <div class="modal-foot">
+      <button type="button" id="modal-cancel" class="btn ghost">取消</button>
+      <button type="submit" class="btn primary">保存</button>
+    </div>
+  </form>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<script src="supabase.js"></script>
+<script src="config.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
