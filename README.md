@@ -22,7 +22,7 @@ jnyxjg/
 - 项目地址：`https://kwklzalpylqkpmqtxkxk.supabase.co`
 - 数据表：`profiles`（账号与角色）、`models`（模特资料）、`model_photos`（照片路径）、
   `custom_fields`（自定义字段）、`audit_logs`（操作日志）
-- 存储桶：`model-photos`、`model-reports`，**均为私有**，只能通过 1 小时有效的签名链接访问
+- 存储桶：`model-photos`、`model-reports`，**均为私有**，只能通过 2 小时有效的签名链接访问（前端自动缓存复用）
 - 行级安全（RLS）：管理员可写、浏览者只读、未开通账号零访问；照片与报告同理
 - 实时：`models`、`model_photos`、`custom_fields` 已加入 `supabase_realtime`，
   任一设备改动后其他设备自动刷新
@@ -57,5 +57,5 @@ jnyxjg/
 
 - **登录报 Invalid login credentials**：密码错，或账号还没邮箱确认（见上一节）。
 - **登录后提示“还没有开通权限”**：让管理员在「账号管理」里把角色改成浏览者。
-- **照片看不到**：签名链接 1 小时过期，刷新页面即可重新签发。
+- **照片一直灰块**：系统会为每张照片自动生成 `.t.jpg` 缩略图（约 480px、20~40KB），列表和详情缩略条优先加载缩略图，只有详情大图用原图；旧照片由管理员登录后自动补齐。
 - **筛选命中 0 条**：多个字段之间是「且」，点「清空全部筛选」重来。
