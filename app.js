@@ -1,12 +1,24 @@
 /* ============================================================
  * jnyxjg · 模特资料管理（静态前端 + Supabase）
  * 权限、数据隔离全部由 Supabase RLS 兜底，前端只做呈现与交互
+ *
+ * 2026-12-30 更新：
+ *  - 筛选精简：主要筛选（去其他城市 / 出国 / 体检报告）+ 次要筛选（眼睛颜色 / 眼皮）
+ *  - 导出改为 PDF：单条或当前筛选结果，一条模特一页，打印对话框里「另存为 PDF」
+ *  - 照片支持图片与视频上传，图片上传前自动压缩，列表/缩略图懒加载
+ *  - 修复详情里除封面外照片空白：打开详情时自动刷新签名链接
+ *  - 性能：筛选计数一次算完、搜索防抖、签名链接缓存
  * ============================================================ */
 (function () {
   'use strict';
 
   var CFG = window.APP_CONFIG || {};
   var sb = window.supabase.createClient(CFG.SUPABASE_URL, CFG.SUPABASE_ANON_KEY);
+
+  var BUCKET = 'model-photos';
+  var SIGN_TTL = 7200;                       // 签名链接有效期（秒）
+  var IMG_MAX_EDGE = 1600;                   // 图片上传前最长边
+  var VIDEO_WARN_SIZE = 60 * 1024 * 1024;    // 视频体积提醒阈值
 
   var FIELDS = [
     { key: 'code', label: '编号', type: 'text' },
@@ -31,21 +43,31 @@
     { key: 'note', label: '备注', type: 'textarea', full: true }
   ];
 
+  // 精简后的筛选字段：主要 / 次要
+  var FILTER_PRIMARY = ['accept_relocate', 'accept_abroad', 'has_medical_report'];
+  var FILTER_SECONDARY = ['eye_color', 'eyelid'];
+
+  var VIDEO_RE = /\.(mp4|m4v|mov|webm|ogv|ogg|avi|mkv|3gp)$/i;
+
   var state = {
     session: null,
     profile: null,
     models: [],
-    photos: {},
+    photos: {},       // model_id -> [{id, path, sort}]
     fields: [],
-    urls: {},
+    urls: {},         // path -> 签名 URL
+    urlExp: {},       // path -> 过期时间戳
     filters: {},
     search: '',
     sort: 'updated_desc',
     viewMode: 'card',
     editingId: null,
     pendingFiles: [],
+    blobUrls: [],
     keepPhotos: [],
-    reportFile: null
+    reportFile: null,
+    secondaryOpen: false,
+    countCache: null
   };
 
   // ---------------- 小工具 ----------------
@@ -65,8 +87,21 @@
     toast._t = setTimeout(function () { t.className = 'toast hidden'; }, 2600);
   }
   function boolStr(v) { return v === true ? '是' : v === false ? '否' : '未填'; }
-  function numOrNull(v) { var n = parseFloat(v); return isNaN(n) ? null : n; }
   function nowIso() { return new Date().toISOString(); }
+  function uniq(arr) {
+    var seen = {}, out = [];
+    arr.forEach(function (x) { if (x && !seen[x]) { seen[x] = 1; out.push(x); } });
+    return out;
+  }
+  function debounce(fn, wait) {
+    var t = null;
+    return function () {
+      var args = arguments, self = this;
+      clearTimeout(t);
+      t = setTimeout(function () { fn.apply(self, args); }, wait);
+    };
+  }
+  function isVideoPath(p) { return VIDEO_RE.test(String(p || '')); }
 
   function defs() {
     var list = FIELDS.map(function (f) { return Object.assign({ id: 'f_' + f.key }, f); });
@@ -143,45 +178,92 @@
   }
 
   // ---------------- 数据加载 ----------------
-  async function loadAll() {
-    var out = await Promise.all([
+  async function fetchAll() {
+    return Promise.all([
       sb.from('models').select('*').order('updated_at', { ascending: false }),
       sb.from('model_photos').select('*').order('sort', { ascending: true }),
       sb.from('custom_fields').select('*').order('sort_order', { ascending: true })
     ]);
-    if (out[0].error) { toast('读取资料失败：' + out[0].error.message, 'err'); return; }
+  }
+
+  async function loadAll() {
+    var out = await fetchAll();
+    if (out[0].error) {                       // 偶发的首次请求失败，重试一次
+      await new Promise(function (r) { setTimeout(r, 350); });
+      out = await fetchAll();
+    }
+    if (out[0].error) {
+      toast('读取资料失败：' + out[0].error.message, 'err');
+      renderList();
+      return;
+    }
     state.models = out[0].data || [];
     state.fields = out[2].error ? [] : (out[2].data || []);
     state.photos = {};
     (out[1].data || []).forEach(function (p) {
       (state.photos[p.model_id] = state.photos[p.model_id] || []).push(p);
     });
-    await signPhotos();
+    state.countCache = null;
+    // 先出列表，再异步补签名链接（避免等图片地址时整页空白）
     renderFilters();
+    renderChips();
     renderList();
     renderFields();
-    renderAccounts();
+    if (!$('#view-accounts').classList.contains('hidden')) renderAccounts();
+    ensureSigned(allPaths()).then(function () {
+      renderList();
+      if (!$('#drawer').classList.contains('hidden')) {
+        var openId = $('#d-title').getAttribute('data-id');
+        if (openId) openDetail(openId);
+      }
+    });
   }
 
-  async function signPhotos() {
+  function allPaths() {
     var paths = [];
     Object.keys(state.photos).forEach(function (mid) {
-      state.photos[mid].forEach(function (p) { paths.push(p.path); });
+      state.photos[mid].forEach(function (p) { if (p.path) paths.push(p.path); });
     });
-    state.urls = {};
-    if (!paths.length) return;
-    var chunk = paths.slice(0, 200);
-    var r = await sb.storage.from('model-photos').createSignedUrls(chunk, 3600);
-    (r.data || []).forEach(function (x) { if (x.signedUrl) state.urls[x.path] = x.signedUrl; });
+    return uniq(paths);
   }
 
-  function photoUrl(mid) {
-    var list = state.photos[mid] || [];
-    for (var i = 0; i < list.length; i++) {
-      var u = state.urls[list[i].path];
-      if (u) return u;
+  // 只给缺失或即将过期的路径签名，避免每次都全量重签
+  async function ensureSigned(paths) {
+    var now = Date.now(), need = [];
+    paths.forEach(function (p) {
+      if (!p) return;
+      if (!state.urls[p] || (state.urlExp[p] || 0) < now + 60000) need.push(p);
+    });
+    need = uniq(need);
+    if (!need.length) return;
+    for (var i = 0; i < need.length; i += 100) {
+      var chunk = need.slice(i, i + 100);
+      var r = await sb.storage.from(BUCKET).createSignedUrls(chunk, SIGN_TTL);
+      (r.data || []).forEach(function (x) {
+        if (x && x.signedUrl && x.path) {
+          state.urls[x.path] = x.signedUrl;
+          state.urlExp[x.path] = Date.now() + SIGN_TTL * 1000;
+        }
+      });
     }
-    return '';
+  }
+
+  // 某个模特的全部媒体（图片 + 视频），已带签名链接
+  function mediaOf(mid) {
+    return (state.photos[mid] || []).map(function (p) {
+      return { id: p.id, path: p.path, sort: p.sort || 0, isVideo: isVideoPath(p.path), url: state.urls[p.path] || '' };
+    });
+  }
+
+  function mediaTag(item, opt) {
+    opt = opt || {};
+    if (!item || !item.url) return '';
+    var cls = opt.cls ? ' class="' + opt.cls + '"' : '';
+    if (item.isVideo) {
+      return '<video' + cls + ' src="' + esc(item.url) + '" muted playsinline preload="metadata"' +
+        (opt.controls ? ' controls' : '') + '></video>';
+    }
+    return '<img' + cls + ' src="' + esc(item.url) + '" alt="" loading="' + (opt.eager ? 'eager' : 'lazy') + '" decoding="async">';
   }
 
   // ---------------- 筛选逻辑 ----------------
@@ -191,8 +273,15 @@
       var f = state.filters[k];
       if (!f) return;
       if (f.kind === 'multi' && f.values.size) n++;
-      if (f.kind === 'range' && (f.min !== null || f.max !== null)) n++;
       if (f.kind === 'text' && f.q) n++;
+    });
+    return n;
+  }
+  function secondaryActiveCount() {
+    var n = 0;
+    FILTER_SECONDARY.forEach(function (key) {
+      var f = state.filters['f_' + key];
+      if (f && f.kind === 'multi' && f.values.size) n++;
     });
     return n;
   }
@@ -209,34 +298,31 @@
 
   function matchRow(m, excludeId) {
     var pass = true;
-    // 全局搜索
     if (state.search) {
       var q = state.search.toLowerCase();
       var hay = [m.name, m.code, m.hometown, m.residence, m.note, (m.interests || []).join(' ')]
         .join(' ').toLowerCase();
       if (hay.indexOf(q) === -1) return false;
     }
-    Object.keys(state.filters).forEach(function (id) {
-      if (!pass || id === excludeId) return;
+    var ids = Object.keys(state.filters);
+    for (var i = 0; i < ids.length; i++) {
+      var id = ids[i];
+      if (id === excludeId) continue;
       var f = state.filters[id];
       var def = defById(id);
-      if (!f || !def) return;
+      if (!f || !def) continue;
       if (f.kind === 'multi') {
-        if (!f.values.size) return;
-        var vals = rowValues(m, def);
-        var hit = false;
+        if (!f.values.size) continue;
+        var vals = rowValues(m, def), hit = false;
         f.values.forEach(function (x) { if (vals.indexOf(x) !== -1) hit = true; });
-        if (!hit) pass = false;
-      } else if (f.kind === 'range') {
-        var n = parseFloat(getVal(m, def));
-        if (f.min !== null && !(n >= f.min)) pass = false;
-        if (f.max !== null && !(n <= f.max)) pass = false;
+        if (!hit) return false;
       } else if (f.kind === 'text') {
-        if (!f.q) return;
-        var s = String(getVal(m, def) === null || getVal(m, def) === undefined ? '' : getVal(m, def)).toLowerCase();
-        if (s.indexOf(f.q.toLowerCase()) === -1) pass = false;
+        if (!f.q) continue;
+        var raw = getVal(m, def);
+        var s = String(raw === null || raw === undefined ? '' : raw).toLowerCase();
+        if (s.indexOf(f.q.toLowerCase()) === -1) return false;
       }
-    });
+    }
     return pass;
   }
 
@@ -253,84 +339,116 @@
     return rows;
   }
 
+  // 每个选项的计数：一次算完，后面复用（原来是每个选项都全表过滤一遍）
+  function buildCounts() {
+    if (state.countCache) return state.countCache;
+    var cache = {};
+    defs().forEach(function (def) {
+      if (FILTER_PRIMARY.indexOf(def.key) === -1 && FILTER_SECONDARY.indexOf(def.key) === -1) return;
+      var map = {};
+      state.models.forEach(function (m) {
+        if (!matchRow(m, def.id)) return;
+        rowValues(m, def).forEach(function (v) { map[v] = (map[v] || 0) + 1; });
+      });
+      cache[def.id] = map;
+    });
+    state.countCache = cache;
+    return cache;
+  }
+
+  function fgroupHtml(def, counts) {
+    var opts = def.type === 'bool' ? ['是', '否', '未填'] : (def.options || []);
+    var cur = state.filters[def.id] || { kind: 'multi', values: new Set() };
+    var cnt = counts[def.id] || {};
+    var html = '<div class="fgroup" data-def="' + def.id + '"><h4>' + esc(def.label) + '</h4><div class="opts">';
+    opts.forEach(function (o) {
+      var on = cur.values.has(o);
+      html += '<label class="opt' + (on ? ' on' : '') + '"><input type="checkbox" data-opt="' + esc(o) + '"' +
+        (on ? ' checked' : '') + '>' + esc(o) + ' <span class="cnt muted">' + (cnt[o] || 0) + '</span></label>';
+    });
+    return html + '</div></div>';
+  }
+
   function renderFilters() {
     var panel = $('#filter-panel');
-    var html = '<div class="filter-grid">';
-    defs().forEach(function (def) {
-      if (def.type === 'textarea' && def.key === 'note') { /* 仍可筛 */ }
-      html += '<div class="fgroup" data-def="' + def.id + '"><h4>' + esc(def.label) + '</h4>';
-      if (def.type === 'number') {
-        var f = state.filters[def.id] || { kind: 'range', min: null, max: null };
-        html += '<div class="range">' +
-          '<input type="number" data-range="min" placeholder="最小" value="' + (f.min === null ? '' : f.min) + '">' +
-          '<span class="muted">~</span>' +
-          '<input type="number" data-range="max" placeholder="最大" value="' + (f.max === null ? '' : f.max) + '">' +
-          '</div>';
-      } else if (def.type === 'select' || def.type === 'bool' || def.type === 'tags' || def.type === 'multiselect') {
-        var opts = def.type === 'bool' ? ['是', '否', '未填'] : (def.options || []);
-        if (def.type === 'tags' || def.type === 'multiselect') {
-          var set = {};
-          state.models.forEach(function (m) { rowValues(m, def).forEach(function (v) { set[v] = 1; }); });
-          Object.keys(set).forEach(function (v) { if (opts.indexOf(v) === -1) opts.push(v); });
-        }
-        var cur = state.filters[def.id] || { kind: 'multi', values: new Set() };
-        html += '<div class="opts">';
-        opts.forEach(function (o) {
-          var base = state.models.filter(function (m) { return matchRow(m, def.id); });
-          var cnt = base.filter(function (m) { return rowValues(m, def).indexOf(o) !== -1; }).length;
-          var on = cur.values.has(o);
-          html += '<label class="opt' + (on ? ' on' : '') + '"><input type="checkbox" data-opt="' + esc(o) + '"' +
-            (on ? ' checked' : '') + '>' + esc(o) + ' <span class="muted">' + cnt + '</span></label>';
-        });
-        html += '</div>';
-      } else {
-        var tf = state.filters[def.id] || { kind: 'text', q: '' };
-        html += '<input type="text" data-text="1" placeholder="包含…" value="' + esc(tf.q) + '">';
-      }
-      html += '</div>';
-    });
-    html += '</div><div class="filter-foot"><span>多选取“或”，字段之间取“且”，数字按区间</span>' +
+    var counts = buildCounts();
+    var byKey = {};
+    defs().forEach(function (d) { byKey[d.key] = d; });
+
+    var primary = FILTER_PRIMARY.map(function (k) { return byKey[k]; }).filter(Boolean);
+    var second = FILTER_SECONDARY.map(function (k) { return byKey[k]; }).filter(Boolean);
+    var secActive = secondaryActiveCount();
+    var open = state.secondaryOpen || secActive > 0;
+
+    var html = '<div class="fsec"><div class="fsec-h">主要筛选</div><div class="filter-grid">' +
+      primary.map(function (d) { return fgroupHtml(d, counts); }).join('') + '</div></div>';
+
+    html += '<div class="fsec"><button type="button" class="fsec-h toggle" id="fsec-toggle">' +
+      '次要筛选（眼睛颜色 / 眼皮）' + (secActive ? ' <span class="badge">' + secActive + '</span>' : '') +
+      '<span class="caret">' + (open ? '▾' : '▸') + '</span></button>' +
+      '<div class="filter-grid' + (open ? '' : ' hidden') + '" id="fsec-body">' +
+      second.map(function (d) { return fgroupHtml(d, counts); }).join('') + '</div></div>';
+
+    html += '<div class="filter-foot"><span>多选取「或」，组之间取「且」</span>' +
       '<button class="btn ghost small" id="clear-filters">清空全部筛选</button></div>';
     panel.innerHTML = html;
 
-    // 事件
     $$('.fgroup', panel).forEach(function (g) {
       var id = g.getAttribute('data-def');
-      var def = defById(id);
       $$('input[data-opt]', g).forEach(function (cb) {
         cb.addEventListener('change', function () {
           var f = state.filters[id] || { kind: 'multi', values: new Set() };
           f.kind = 'multi';
           if (cb.checked) f.values.add(cb.getAttribute('data-opt'));
           else f.values.delete(cb.getAttribute('data-opt'));
-          state.filters[id] = f;
-          renderFilters(); renderChips(); renderList();
+          if (f.values.size) state.filters[id] = f; else delete state.filters[id];
+          state.countCache = null;
+          cb.closest('.opt').classList.toggle('on', cb.checked);
+          refreshFilterCounts();
+          renderChips(); renderList(); updateBadge();
         });
       });
-      $$('input[data-range]', g).forEach(function (inp) {
-        inp.addEventListener('input', function () {
-          var f = state.filters[id] || { kind: 'range', min: null, max: null };
-          f.kind = 'range';
-          f[inp.getAttribute('data-range')] = inp.value === '' ? null : parseFloat(inp.value);
-          state.filters[id] = f;
-          renderChips(); renderList();
-        });
-        inp.addEventListener('change', function () { renderFilters(); });
-      });
-      var tx = $('input[data-text]', g);
-      if (tx) {
-        tx.addEventListener('input', function () {
-          state.filters[id] = { kind: 'text', q: tx.value };
-          renderChips(); renderList();
-        });
-      }
+    });
+
+    var tg = $('#fsec-toggle');
+    if (tg) tg.addEventListener('click', function () {
+      state.secondaryOpen = !open;
+      renderFilters();
     });
     var clr = $('#clear-filters');
     if (clr) clr.addEventListener('click', function () {
-      state.filters = {}; state.search = ''; $('#search').value = '';
+      state.filters = {}; state.search = '';
+      if ($('#search')) $('#search').value = '';
+      state.countCache = null;
       renderFilters(); renderChips(); renderList();
     });
+    updateBadge();
+  }
+
+  // 只更新数字与次要筛选徽标，不重建 DOM
+  function refreshFilterCounts() {
+    var counts = buildCounts();
+    $$('#filter-panel .fgroup').forEach(function (g) {
+      var map = counts[g.getAttribute('data-def')] || {};
+      $$('input[data-opt]', g).forEach(function (cb) {
+        var span = cb.parentNode.querySelector('.cnt');
+        if (span) span.textContent = map[cb.getAttribute('data-opt')] || 0;
+      });
+    });
+    var secActive = secondaryActiveCount();
+    var tg = $('#fsec-toggle');
+    if (tg) {
+      var b = tg.querySelector('.badge');
+      if (secActive) {
+        if (!b) { b = document.createElement('span'); b.className = 'badge'; tg.insertBefore(b, tg.querySelector('.caret')); }
+        b.textContent = secActive;
+      } else if (b) b.remove();
+    }
+  }
+
+  function updateBadge() {
     var badge = $('#filter-badge');
+    if (!badge) return;
     var n = filtersActiveCount();
     badge.textContent = n;
     badge.classList.toggle('hidden', n === 0);
@@ -344,13 +462,8 @@
       var def = defById(id);
       if (!f || !def) return;
       if (f.kind === 'multi' && f.values.size) {
-        var arr = Array.from(f.values);
-        html += '<span class="chip">' + esc(def.label) + '：' + esc(arr.join(' / ')) +
+        html += '<span class="chip">' + esc(def.label) + '：' + esc(Array.from(f.values).join(' / ')) +
           ' <button data-chip="' + id + '">✕</button></span>';
-      }
-      if (f.kind === 'range' && (f.min !== null || f.max !== null)) {
-        html += '<span class="chip">' + esc(def.label) + '：' + (f.min === null ? '不限' : f.min) + '~' +
-          (f.max === null ? '不限' : f.max) + ' <button data-chip="' + id + '">✕</button></span>';
       }
       if (f.kind === 'text' && f.q) {
         html += '<span class="chip">' + esc(def.label) + ' 含「' + esc(f.q) + '」 <button data-chip="' + id + '">✕</button></span>';
@@ -360,6 +473,7 @@
     $$('button[data-chip]', box).forEach(function (b) {
       b.addEventListener('click', function () {
         delete state.filters[b.getAttribute('data-chip')];
+        state.countCache = null;
         renderFilters(); renderChips(); renderList();
       });
     });
@@ -378,7 +492,8 @@
     if (isCard) {
       var h = '';
       rows.forEach(function (m) {
-        var u = photoUrl(m.id);
+        var media = mediaOf(m.id);
+        var cover = media[0];
         var tags = '';
         if (m.height) tags += '<span class="tag">' + esc(m.height) + 'cm</span>';
         if (m.weight) tags += '<span class="tag">' + esc(m.weight) + 'kg</span>';
@@ -387,8 +502,11 @@
         if (m.infectious_disease === true) tags += '<span class="tag warn">传染病</span>';
         if (m.has_medical_report === true) tags += '<span class="tag ok">有体检</span>';
         h += '<article class="mcard" data-id="' + m.id + '">' +
-          '<div class="mcard-photo" style="' + (u ? 'background-image:url(\'' + u + '\')' : '') + '">' +
-          (u ? '' : '<span class="noimg">J</span>') + '</div>' +
+          '<div class="mcard-photo">' +
+          (cover && cover.url
+            ? mediaTag(cover, { cls: 'cover' }) + (cover.isVideo ? '<span class="vbadge">▶</span>' : '')
+            : '<span class="noimg">J</span>') +
+          '</div>' +
           '<div class="mcard-body">' +
           '<div class="mcard-name"><span>' + esc(m.name || '未命名') + '</span>' +
           '<span class="mcard-code">' + esc(m.code || '') + '</span></div>' +
@@ -396,8 +514,9 @@
           '<div class="tags">' + tags + '</div>' +
           '</div></article>';
       });
-      $('#grid').innerHTML = h;
-      $$('.mcard').forEach(function (c) {
+      var grid = $('#grid');
+      grid.innerHTML = h;
+      $$('.mcard', grid).forEach(function (c) {
         c.addEventListener('click', function () { openDetail(c.getAttribute('data-id')); });
       });
     } else {
@@ -414,8 +533,9 @@
           '<td>' + esc((m.updated_at || '').slice(0, 16).replace('T', ' ')) + '</td></tr>';
       });
       t += '</tbody></table>';
-      $('#table-wrap').innerHTML = t;
-      $$('#table-wrap tbody tr').forEach(function (tr) {
+      var wrap = $('#table-wrap');
+      wrap.innerHTML = t;
+      $$('tbody tr', wrap).forEach(function (tr) {
         tr.addEventListener('click', function () { openDetail(tr.getAttribute('data-id')); });
       });
     }
@@ -432,15 +552,24 @@
     if (!m) return;
     var isAdmin = state.profile && state.profile.role === 'admin';
     var photos = state.photos[id] || [];
-    var html = '<div class="gallery">' +
-      '<div class="gallery-main" id="gmain" style="' +
-      (photos.length && state.urls[photos[0].path] ? 'background-image:url(\'' + state.urls[photos[0].path] + '\')' : '') + '">' +
-      (photos.length ? '' : '<span class="noimg">J</span>') + '</div>';
-    if (photos.length > 1) {
+    // 打开详情时确认签名链接仍然有效（过期会导致除封面外全部空白）
+    var need = photos.map(function (p) { return p.path; });
+    var stale = need.some(function (p) {
+      return !state.urls[p] || (state.urlExp[p] || 0) < Date.now() + 60000;
+    });
+    if (stale) await ensureSigned(need);
+    var media = mediaOf(id);
+
+    var html = '<div class="gallery"><div class="gallery-main" id="gmain">' +
+      (media.length ? mediaTag(media[0], { cls: 'main-media', controls: true, eager: true }) : '<span class="noimg">J</span>') +
+      (media.length && media[0].isVideo ? '<span class="vbadge big">视频</span>' : '') +
+      '</div>';
+    if (media.length > 1) {
       html += '<div class="thumbs">';
-      photos.forEach(function (p, i) {
-        var u = state.urls[p.path] || '';
-        html += '<div class="thumb' + (i === 0 ? ' on' : '') + '" data-u="' + u + '" style="background-image:url(\'' + u + '\')"></div>';
+      media.forEach(function (item, i) {
+        html += '<button type="button" class="thumb' + (i === 0 ? ' on' : '') + '" data-i="' + i + '">' +
+          mediaTag(item, { cls: 'thumb-media' }) +
+          (item.isVideo ? '<span class="vbadge sm">▶</span>' : '') + '</button>';
       });
       html += '</div>';
     }
@@ -459,28 +588,38 @@
     if (m.medical_report_path) {
       html += '<div class="sec-title">体检报告</div><div><button class="btn ghost small" id="open-report">打开体检报告</button></div>';
     }
-    if (isAdmin) {
-      html += '<div class="drawer-foot"><button class="btn primary" id="d-edit">编辑</button>' +
-        '<button class="btn danger" id="d-del">删除</button></div>';
-    }
+    html += '<div class="drawer-foot">' +
+      '<button class="btn ghost" id="d-pdf">导出 PDF</button>' +
+      (isAdmin ? '<button class="btn primary" id="d-edit">编辑</button><button class="btn danger" id="d-del">删除</button>' : '') +
+      '</div>';
+
     $('#d-title').textContent = (m.name || '未命名') + (m.code ? ' · ' + m.code : '');
+    $('#d-title').setAttribute('data-id', id);
     $('#drawer-body').innerHTML = html;
     $('#drawer').classList.remove('hidden');
     $('#drawer-mask').classList.remove('hidden');
 
-    $$('#drawer-body .thumb').forEach(function (t) {
-      t.addEventListener('click', function () {
+    $$('#drawer-body .thumb').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var i = parseInt(btn.getAttribute('data-i'), 10);
+        var item = media[i];
+        if (!item) return;
         $$('#drawer-body .thumb').forEach(function (x) { x.classList.remove('on'); });
-        t.classList.add('on');
-        $('#gmain').style.backgroundImage = 'url(\'' + t.getAttribute('data-u') + '\')';
+        btn.classList.add('on');
+        var box = $('#gmain');
+        box.innerHTML = mediaTag(item, { cls: 'main-media', controls: true, eager: true }) +
+          (item.isVideo ? '<span class="vbadge big">视频</span>' : '');
       });
     });
+
     var rp = $('#open-report');
     if (rp) rp.addEventListener('click', async function () {
       var r = await sb.storage.from('model-reports').createSignedUrl(m.medical_report_path, 600);
       if (r.error) { toast('报告读取失败：' + r.error.message, 'err'); return; }
       window.open(r.data.signedUrl, '_blank');
     });
+    var pdf = $('#d-pdf');
+    if (pdf) pdf.addEventListener('click', function () { exportPdf([id]); });
     var ed = $('#d-edit');
     if (ed) ed.addEventListener('click', function () { closeDrawer(); openForm(id); });
     var dl = $('#d-del');
@@ -490,6 +629,8 @@
   function closeDrawer() {
     $('#drawer').classList.add('hidden');
     $('#drawer-mask').classList.add('hidden');
+    var box = $('#gmain');
+    if (box) box.innerHTML = '';
   }
 
   // ---------------- 新增 / 编辑 ----------------
@@ -539,6 +680,8 @@
     state.editingId = id || null;
     state.pendingFiles = [];
     state.keepPhotos = [];
+    state.blobUrls.forEach(function (u) { URL.revokeObjectURL(u); });
+    state.blobUrls = [];
     state.reportFile = null;
     var m = id ? findModel(id) : null;
     $('#modal-title').textContent = m ? '编辑资料' : '新增资料';
@@ -548,16 +691,14 @@
       html += '<label class="' + (def.type === 'textarea' ? 'full' : '') + '">' + esc(def.label) +
         (def.required ? ' <span style="color:#d9534f">*</span>' : '') + fieldInput(def, v) + '</label>';
       if (def.noteKey) {
-        html += '<label class="' + '' + '">' + esc(def.noteLabel) +
+        html += '<label>' + esc(def.noteLabel) +
           '<input data-note="' + def.noteKey + '" value="' + esc(m && m[def.noteKey] ? m[def.noteKey] : '') + '"></label>';
       }
     });
-    // 照片
-    html += '<div class="full"><label>照片（可多选，私有存储）</label><div class="upload-box">' +
-      '<input type="file" id="photo-input" accept="image/*" multiple>' +
-      '<div class="hint">支持 JPG/PNG/WebP，单张建议不超过 5MB</div>' +
+    html += '<div class="full"><label>照片 / 视频（可多选，私有存储）</label><div class="upload-box">' +
+      '<input type="file" id="photo-input" accept="image/*,video/*" multiple>' +
+      '<div class="hint">支持图片（JPG/PNG/WebP，自动压缩到长边 1600px）与视频（MP4/MOV/WebM，单个建议不超过 50MB）</div>' +
       '<div class="photo-preview" id="photo-preview"></div></div></div>';
-    // 体检报告
     html += '<div class="full"><label>体检报告文件（PDF/图片，可选）</label><div class="upload-box">' +
       '<input type="file" id="report-input" accept="application/pdf,image/*">' +
       '<div class="hint" id="report-hint">' + (m && m.medical_report_path ? '已上传，重新选择将覆盖' : '未上传') + '</div></div></div>';
@@ -566,7 +707,6 @@
     $('#modal').classList.remove('hidden');
     $('#modal-mask').classList.remove('hidden');
 
-    // 已有照片预览（带删除）
     if (m) {
       state.keepPhotos = (state.photos[m.id] || []).map(function (p) { return p; });
       renderPhotoPreview();
@@ -578,7 +718,10 @@
       renderPhotoPreview();
     });
     var ri = $('#report-input');
-    ri.addEventListener('change', function () { state.reportFile = (ri.files || [])[0] || null; });
+    ri.addEventListener('change', function () {
+      state.reportFile = (ri.files || [])[0] || null;
+      if (state.reportFile) $('#report-hint').textContent = '已选择：' + state.reportFile.name;
+    });
     $$('#form-fields .opts').forEach(function (box) {
       $$('input[type=checkbox]', box).forEach(function (cb) {
         cb.addEventListener('change', function () { cb.closest('.opt').classList.toggle('on', cb.checked); });
@@ -589,13 +732,25 @@
   function renderPhotoPreview() {
     var box = $('#photo-preview');
     if (!box) return;
+    state.blobUrls.forEach(function (u) { URL.revokeObjectURL(u); });
+    state.blobUrls = [];
     var html = '';
     state.keepPhotos.forEach(function (p) {
-      var u = state.urls[p.path] || '';
-      html += '<div class="p" style="background-image:url(\'' + u + '\')"><button data-del="' + p.id + '">✕</button></div>';
+      var item = { path: p.path, isVideo: isVideoPath(p.path), url: state.urls[p.path] || '' };
+      html += '<div class="p" data-kind="' + (item.isVideo ? 'video' : 'image') + '">' +
+        (item.url ? mediaTag(item, { cls: 'pv-media' }) : '<span class="pv-none">无预览</span>') +
+        (item.isVideo ? '<span class="vbadge sm">▶</span>' : '') +
+        '<button type="button" data-del="' + p.id + '">✕</button></div>';
     });
     state.pendingFiles.forEach(function (f, i) {
-      html += '<div class="p" style="background-image:url(\'' + URL.createObjectURL(f) + '\')"><button data-pend="' + i + '">✕</button></div>';
+      var isVid = /^video\//.test(f.type) || VIDEO_RE.test(f.name);
+      var u = URL.createObjectURL(f);
+      state.blobUrls.push(u);
+      html += '<div class="p">' +
+        (isVid
+          ? '<video class="pv-media" src="' + esc(u) + '" muted playsinline preload="metadata"></video><span class="vbadge sm">▶</span>'
+          : '<img class="pv-media" src="' + esc(u) + '" alt="">') +
+        '<button type="button" data-pend="' + i + '">✕</button></div>';
     });
     box.innerHTML = html;
     $$('button[data-pend]', box).forEach(function (b) {
@@ -609,12 +764,12 @@
         var pid = b.getAttribute('data-del');
         var p = state.keepPhotos.filter(function (x) { return x.id === pid; })[0];
         if (!p) return;
-        if (!confirm('删除这张照片？')) return;
+        if (!confirm('删除这个文件？')) return;
         await sb.from('model_photos').delete().eq('id', pid);
-        await sb.storage.from('model-photos').remove([p.path]);
+        await sb.storage.from(BUCKET).remove([p.path]);
         state.keepPhotos = state.keepPhotos.filter(function (x) { return x.id !== pid; });
         renderPhotoPreview();
-        toast('照片已删除', 'ok');
+        toast('已删除', 'ok');
         scheduleReload();
       });
     });
@@ -627,11 +782,10 @@
       if (def.custom) {
         var box = $('#in_' + def.id);
         if (!box) return;
+        payload.custom = payload.custom || {};
         if (def.type === 'multiselect') {
-          payload.custom = payload.custom || {};
           payload.custom[def.key] = $$('input:checked', box).map(function (c) { return c.value; });
         } else {
-          payload.custom = payload.custom || {};
           payload.custom[def.key] = readOne(box, def);
         }
         return;
@@ -657,6 +811,36 @@
     return v;
   }
 
+  // 图片上传前压缩：长边不超过 1600px，转 JPEG
+  function shrinkImage(file) {
+    return new Promise(function (resolve) {
+      if (!/^image\//.test(file.type) || /gif/i.test(file.type) || /svg/i.test(file.type)) { resolve(file); return; }
+      var url = URL.createObjectURL(file);
+      var img = new Image();
+      img.onload = function () {
+        try {
+          var w = img.naturalWidth, h = img.naturalHeight;
+          var scale = Math.min(1, IMG_MAX_EDGE / Math.max(w, h));
+          var cw = Math.max(1, Math.round(w * scale)), ch = Math.max(1, Math.round(h * scale));
+          var cv = document.createElement('canvas');
+          cv.width = cw; cv.height = ch;
+          cv.getContext('2d').drawImage(img, 0, 0, cw, ch);
+          cv.toBlob(function (blob) {
+            URL.revokeObjectURL(url);
+            if (!blob) { resolve(file); return; }
+            var name = (file.name || 'photo').replace(/\.[^.]+$/, '') + '.jpg';
+            resolve(new File([blob], name, { type: 'image/jpeg' }));
+          }, 'image/jpeg', 0.85);
+        } catch (e) {
+          URL.revokeObjectURL(url);
+          resolve(file);
+        }
+      };
+      img.onerror = function () { URL.revokeObjectURL(url); resolve(file); };
+      img.src = url;
+    });
+  }
+
   async function saveForm(e) {
     e.preventDefault();
     var payload = collectForm();
@@ -675,16 +859,27 @@
     if (res.error) { toast('保存失败：' + res.error.message, 'err'); return; }
     mid = res.data.id;
 
-    // 上传照片
-    var saved = 0;
+    // 上传图片 / 视频
+    var saved = 0, failed = 0;
+    var base = (state.photos[mid] || []).length;
     for (var i = 0; i < state.pendingFiles.length; i++) {
       var f = state.pendingFiles[i];
-      var ext = (f.name.split('.').pop() || 'jpg').toLowerCase();
+      var isVid = /^video\//.test(f.type) || VIDEO_RE.test(f.name);
+      var blob = f;
+      var ext;
+      if (isVid) {
+        if (f.size > VIDEO_WARN_SIZE) { toast('视频「' + f.name + '」超过 60MB，已跳过', 'err'); failed++; continue; }
+        ext = (f.name.split('.').pop() || 'mp4').toLowerCase();
+      } else {
+        blob = await shrinkImage(f);
+        ext = 'jpg';
+      }
       var path = mid + '/' + Date.now() + '-' + Math.random().toString(36).slice(2, 8) + '.' + ext;
-      var up = await sb.storage.from('model-photos').upload(path, f, { contentType: f.type, upsert: false });
-      if (up.error) { toast('照片上传失败：' + up.error.message, 'err'); continue; }
-      var ins = await sb.from('model_photos').insert({ model_id: mid, path: path, sort: (state.photos[mid] || []).length + i });
-      if (!ins.error) saved++;
+      if (state.pendingFiles.length > 1) toast('正在上传 ' + (i + 1) + '/' + state.pendingFiles.length + '…');
+      var up = await sb.storage.from(BUCKET).upload(path, blob, { contentType: blob.type || f.type, upsert: false });
+      if (up.error) { toast('上传失败：' + up.error.message, 'err'); failed++; continue; }
+      var ins = await sb.from('model_photos').insert({ model_id: mid, path: path, sort: base + i });
+      if (!ins.error) saved++; else failed++;
     }
     // 上传体检报告
     if (state.reportFile) {
@@ -706,7 +901,7 @@
     }).then(function () { }, function () { });
 
     closeModal();
-    toast(state.editingId ? '已保存' : '已新增' + (saved ? '，' + saved + ' 张照片' : ''), 'ok');
+    toast((state.editingId ? '已保存' : '已新增') + (saved ? '，' + saved + ' 个媒体文件' : '') + (failed ? '，' + failed + ' 个失败' : ''), failed ? 'err' : 'ok');
     await loadAll();
   }
 
@@ -714,6 +909,8 @@
     $('#modal').classList.add('hidden');
     $('#modal-mask').classList.add('hidden');
     state.pendingFiles = [];
+    state.blobUrls.forEach(function (u) { URL.revokeObjectURL(u); });
+    state.blobUrls = [];
   }
 
   async function removeModel(id) {
@@ -723,7 +920,7 @@
     var files = (state.photos[id] || []).map(function (p) { return p.path; });
     var r = await sb.from('models').delete().eq('id', id);
     if (r.error) { toast('删除失败：' + r.error.message, 'err'); return; }
-    if (files.length) await sb.storage.from('model-photos').remove(files);
+    if (files.length) await sb.storage.from(BUCKET).remove(files);
     if (m.medical_report_path) await sb.storage.from('model-reports').remove([m.medical_report_path]);
     await sb.from('audit_logs').insert({
       actor: state.session.user.id, actor_email: state.profile.email,
@@ -776,7 +973,6 @@
     if (!confirm('删除这个字段？所有资料里该字段的数据会被清空，且不可恢复。')) return;
     var r = await sb.from('custom_fields').delete().eq('id', id);
     if (r.error) { toast('删除失败：' + r.error.message, 'err'); return; }
-    // 清理数据
     var rows = await sb.from('models').select('id, custom').not('custom', 'is', null);
     if (!rows.error) {
       var jobs = [];
@@ -836,7 +1032,97 @@
     });
   }
 
-  // ---------------- 导出 ----------------
+  // ---------------- 导出 PDF ----------------
+  function pdfCss() {
+    return [
+      '@page{size:A4;margin:12mm}',
+      '*{box-sizing:border-box}',
+      'body{margin:0;color:#12262b;font:12px/1.62 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#fff}',
+      '.sheet{padding:0 2mm 6mm}',
+      '.sheet + .sheet{page-break-before:always}',
+      '.hd{display:flex;justify-content:space-between;align-items:flex-end;border-bottom:2px solid #0f2e31;padding-bottom:6px;margin-bottom:10px}',
+      '.hd h1{font-size:20px;margin:0}',
+      '.hd .meta{font-size:10.5px;color:#7d9198;text-align:right;line-height:1.5}',
+      '.gal{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}',
+      '.gal figure{margin:0;width:calc(33.33% - 4px);height:62mm;overflow:hidden;border-radius:6px;background:#eef2f3}',
+      '.gal img{width:100%;height:100%;object-fit:cover;display:block}',
+      '.gal figcaption{font-size:9px;color:#7d9198;margin-top:2px}',
+      '.grid{display:grid;grid-template-columns:1fr 1fr;gap:4px 10px}',
+      '.it{border:1px solid #e2e8ea;border-radius:6px;padding:4px 8px;break-inside:avoid}',
+      '.it dt{font-size:9.5px;color:#7d9198;margin:0}',
+      '.it dd{margin:0;font-size:11.5px;font-weight:600;word-break:break-word}',
+      '.it.full{grid-column:1/-1}',
+      '.note{margin-top:8px;font-size:10.5px;color:#7d9198}',
+      '.tip{position:fixed;left:0;right:0;bottom:0;background:#0f2e31;color:#fff;padding:8px 14px;font-size:11px;text-align:center}',
+      '@media print{.tip{display:none}}'
+    ].join('');
+  }
+
+  function pdfSheet(m) {
+    var media = mediaOf(m.id);
+    var imgs = media.filter(function (x) { return !x.isVideo && x.url; });
+    var vids = media.filter(function (x) { return x.isVideo; });
+    var h = '<section class="sheet">';
+    h += '<div class="hd"><div><h1>' + esc(m.name || '未命名') + '</h1>' +
+      '<div class="note">编号：' + esc(m.code || '—') + '</div></div>' +
+      '<div class="meta">资料导出 · ' + esc(new Date().toLocaleString('zh-CN')) +
+      '<br>更新于 ' + esc((m.updated_at || '').slice(0, 16).replace('T', ' ')) + '</div></div>';
+    if (imgs.length) {
+      h += '<div class="gal">';
+      imgs.slice(0, 3).forEach(function (x, i) {
+        h += '<figure><img src="' + esc(x.url) + '" alt=""><figcaption>照片 ' + (i + 1) + '</figcaption></figure>';
+      });
+      h += '</div>';
+    }
+    if (imgs.length > 3) {
+      h += '<div class="gal">';
+      imgs.slice(3, 6).forEach(function (x, i) {
+        h += '<figure><img src="' + esc(x.url) + '" alt=""><figcaption>照片 ' + (i + 4) + '</figcaption></figure>';
+      });
+      h += '</div>';
+    }
+    h += '<div class="grid">';
+    defs().forEach(function (def) {
+      var v = display(def, getVal(m, def));
+      h += '<div class="it' + (def.type === 'textarea' ? ' full' : '') + '"><dt>' + esc(def.label) + '</dt><dd>' + esc(v) + '</dd></div>';
+      if (def.noteKey && m[def.noteKey]) {
+        h += '<div class="it full"><dt>' + esc(def.noteLabel) + '</dt><dd>' + esc(m[def.noteKey]) + '</dd></div>';
+      }
+    });
+    h += '</div>';
+    var extra = [];
+    if (vids.length) extra.push('视频 ' + vids.length + ' 个（PDF 无法放置视频，请在系统详情页播放）');
+    if (m.medical_report_path) extra.push('体检报告已上传（可在系统详情页打开）');
+    if (extra.length) h += '<div class="note">' + extra.map(esc).join(' ｜ ') + '</div>';
+    return h + '</section>';
+  }
+
+  function exportPdf(ids) {
+    var list = (ids && ids.length ? ids.map(findModel) : filtered()).filter(Boolean);
+    if (!list.length) { toast('没有可导出的资料', 'err'); return; }
+    var title = '模特资料 · ' + (list.length === 1 ? (list[0].name || '未命名') : (list.length + ' 份'));
+    var html = '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">' +
+      '<title>' + esc(title) + '</title><style>' + pdfCss() + '</style></head><body>' +
+      list.map(pdfSheet).join('') +
+      '<div class="tip">在打印窗口里把「目标」选成「另存为 PDF」，点保存即可得到 PDF 文件</div>' +
+      '</body></html>';
+    var w = window.open('', '_blank');
+    if (!w) { toast('浏览器拦截了新窗口，请允许弹窗后重试', 'err'); return; }
+    w.document.open();
+    w.document.write(html);
+    w.document.close();
+    toast('正在生成 PDF 预览（共 ' + list.length + ' 份）', 'ok');
+    var printed = false;
+    var go = function () {
+      if (printed) return;
+      printed = true;
+      try { w.focus(); w.print(); } catch (e) { }
+    };
+    w.onload = function () { setTimeout(go, 800); };
+    setTimeout(go, 3000);   // 图片很慢时也保证弹出打印
+  }
+
+  // 保留 CSV 导出（字段管理里可继续用）
   function exportCsv() {
     var rows = filtered();
     var cols = defs();
@@ -862,7 +1148,7 @@
   var reloadTimer = null;
   function scheduleReload() {
     clearTimeout(reloadTimer);
-    reloadTimer = setTimeout(function () { loadAll(); }, 400);
+    reloadTimer = setTimeout(function () { loadAll(); }, 500);
   }
   function subscribeRealtime() {
     sb.channel('jnyxjg-live')
@@ -927,10 +1213,11 @@
       });
     });
 
-    $('#search').addEventListener('input', function (e) {
-      state.search = e.target.value.trim();
+    var onSearch = debounce(function (val) {
+      state.search = val;
       renderList();
-    });
+    }, 160);
+    $('#search').addEventListener('input', function (e) { onSearch(e.target.value.trim()); });
     $('#sort').addEventListener('change', function (e) { state.sort = e.target.value; renderList(); });
     $$('.seg-btn').forEach(function (b) {
       b.addEventListener('click', function () {
@@ -944,7 +1231,7 @@
       $('#filter-panel').classList.toggle('hidden');
     });
     $('#add-btn').addEventListener('click', function () { openForm(null); });
-    $('#export-btn').addEventListener('click', exportCsv);
+    $('#export-btn').addEventListener('click', function () { exportPdf(); });
     $('#field-form').addEventListener('submit', addField);
     $('#f-type').addEventListener('change', function () {
       var t = $('#f-type').value;
@@ -960,6 +1247,15 @@
       if (e.key === 'Escape') { closeDrawer(); closeModal(); }
     });
   }
+
+  // 供排障使用（不暴露任何写操作）
+  window.__JNYX = {
+    state: state,
+    filtered: filtered,
+    openDetail: openDetail,
+    exportPdf: exportPdf,
+    exportCsv: exportCsv
+  };
 
   bind();
   boot();
