@@ -151,7 +151,7 @@ td.wrap{white-space:normal;max-width:260px}
 .drawer-title{font-size:17px;font-weight:800}
 .drawer-body{padding:16px 18px 28px;overflow:auto}
 .gallery{display:grid;gap:8px}
-.gallery-main{aspect-ratio:3/4;border-radius:12px;background:#0b1113;position:relative;overflow:hidden}
+.gallery-main{aspect-ratio:3/4;border-radius:12px;background:#0b1113;position:relative;overflow:hidden;background-size:contain;background-position:center;background-repeat:no-repeat}
 .gallery-main img,.gallery-main video{width:100%;height:100%;object-fit:contain;display:block;border:0;background:#0b1113}
 .gallery-main .noimg{position:absolute;inset:0;display:grid;place-items:center;color:#b6c5c9;font-weight:800;font-size:40px;background:#eef2f3}
 .thumbs{display:flex;gap:8px;overflow:auto;padding-bottom:4px}

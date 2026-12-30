@@ -102,6 +102,8 @@
     };
   }
   function isVideoPath(p) { return VIDEO_RE.test(String(p || '')); }
+  // 缩略图约定：原图 path 后面加 .t.jpg（约 320px，20~40KB），列表和缩略条都读它
+  function thumbPath(p) { return p + '.t.jpg'; }
 
   function defs() {
     var list = FIELDS.map(function (f) { return Object.assign({ id: 'f_' + f.key }, f); });
@@ -216,13 +218,18 @@
         var openId = $('#d-title').getAttribute('data-id');
         if (openId) openDetail(openId);
       }
+      setTimeout(backfillThumbs, 900);
     });
   }
 
   function allPaths() {
     var paths = [];
     Object.keys(state.photos).forEach(function (mid) {
-      state.photos[mid].forEach(function (p) { if (p.path) paths.push(p.path); });
+      state.photos[mid].forEach(function (p) {
+        if (!p.path) return;
+        paths.push(p.path);
+        if (!isVideoPath(p.path)) paths.push(thumbPath(p.path));
+      });
     });
     return uniq(paths);
   }
@@ -251,19 +258,26 @@
   // 某个模特的全部媒体（图片 + 视频），已带签名链接
   function mediaOf(mid) {
     return (state.photos[mid] || []).map(function (p) {
-      return { id: p.id, path: p.path, sort: p.sort || 0, isVideo: isVideoPath(p.path), url: state.urls[p.path] || '' };
+      var vid = isVideoPath(p.path);
+      return {
+        id: p.id, path: p.path, sort: p.sort || 0, isVideo: vid,
+        url: state.urls[p.path] || '',
+        thumb: vid ? '' : (state.urls[thumbPath(p.path)] || '')
+      };
     });
   }
 
   function mediaTag(item, opt) {
     opt = opt || {};
-    if (!item || !item.url) return '';
+    if (!item) return '';
+    var src = opt.thumb ? (item.thumb || item.url) : item.url;
+    if (!src) return '';
     var cls = opt.cls ? ' class="' + opt.cls + '"' : '';
     if (item.isVideo) {
-      return '<video' + cls + ' src="' + esc(item.url) + '" muted playsinline preload="metadata"' +
-        (opt.controls ? ' controls' : '') + '></video>';
+      return '<video' + cls + ' src="' + esc(src) + '" muted playsinline preload="' +
+        (opt.controls ? 'metadata' : 'none') + '"' + (opt.controls ? ' controls' : '') + '></video>';
     }
-    return '<img' + cls + ' src="' + esc(item.url) + '" alt="" loading="' + (opt.eager ? 'eager' : 'lazy') + '" decoding="async">';
+    return '<img' + cls + ' src="' + esc(src) + '" alt="" loading="' + (opt.eager ? 'eager' : 'lazy') + '" decoding="async">';
   }
 
   // ---------------- 筛选逻辑 ----------------
@@ -491,7 +505,7 @@
 
     if (isCard) {
       var h = '';
-      rows.forEach(function (m) {
+      rows.forEach(function (m, idx) {
         var media = mediaOf(m.id);
         var cover = media[0];
         var tags = '';
@@ -503,8 +517,8 @@
         if (m.has_medical_report === true) tags += '<span class="tag ok">有体检</span>';
         h += '<article class="mcard" data-id="' + m.id + '">' +
           '<div class="mcard-photo">' +
-          (cover && cover.url
-            ? mediaTag(cover, { cls: 'cover' }) + (cover.isVideo ? '<span class="vbadge">▶</span>' : '')
+          (cover && (cover.url || cover.thumb)
+            ? mediaTag(cover, { cls: 'cover', thumb: true, eager: idx < 8 }) + (cover.isVideo ? '<span class="vbadge">▶</span>' : '')
             : '<span class="noimg">J</span>') +
           '</div>' +
           '<div class="mcard-body">' +
@@ -560,7 +574,9 @@
     if (stale) await ensureSigned(need);
     var media = mediaOf(id);
 
-    var html = '<div class="gallery"><div class="gallery-main" id="gmain">' +
+    var coverBg = media.length && media[0].thumb
+      ? ' style="background-image:url(&quot;' + esc(media[0].thumb) + '&quot;)"' : '';
+    var html = '<div class="gallery"><div class="gallery-main" id="gmain"' + coverBg + '>' +
       (media.length ? mediaTag(media[0], { cls: 'main-media', controls: true, eager: true }) : '<span class="noimg">J</span>') +
       (media.length && media[0].isVideo ? '<span class="vbadge big">视频</span>' : '') +
       '</div>';
@@ -568,7 +584,7 @@
       html += '<div class="thumbs">';
       media.forEach(function (item, i) {
         html += '<button type="button" class="thumb' + (i === 0 ? ' on' : '') + '" data-i="' + i + '">' +
-          mediaTag(item, { cls: 'thumb-media' }) +
+          mediaTag(item, { cls: 'thumb-media', thumb: true, eager: true }) +
           (item.isVideo ? '<span class="vbadge sm">▶</span>' : '') + '</button>';
       });
       html += '</div>';
@@ -607,6 +623,7 @@
         $$('#drawer-body .thumb').forEach(function (x) { x.classList.remove('on'); });
         btn.classList.add('on');
         var box = $('#gmain');
+        box.style.backgroundImage = item.thumb ? 'url("' + item.thumb + '")' : '';
         box.innerHTML = mediaTag(item, { cls: 'main-media', controls: true, eager: true }) +
           (item.isVideo ? '<span class="vbadge big">视频</span>' : '');
       });
@@ -736,9 +753,13 @@
     state.blobUrls = [];
     var html = '';
     state.keepPhotos.forEach(function (p) {
-      var item = { path: p.path, isVideo: isVideoPath(p.path), url: state.urls[p.path] || '' };
+      var vid = isVideoPath(p.path);
+      var item = {
+        path: p.path, isVideo: vid, url: state.urls[p.path] || '',
+        thumb: vid ? '' : (state.urls[thumbPath(p.path)] || '')
+      };
       html += '<div class="p" data-kind="' + (item.isVideo ? 'video' : 'image') + '">' +
-        (item.url ? mediaTag(item, { cls: 'pv-media' }) : '<span class="pv-none">无预览</span>') +
+        ((item.thumb || item.url) ? mediaTag(item, { cls: 'pv-media', thumb: true, eager: true }) : '<span class="pv-none">无预览</span>') +
         (item.isVideo ? '<span class="vbadge sm">▶</span>' : '') +
         '<button type="button" data-del="' + p.id + '">✕</button></div>';
     });
@@ -841,6 +862,77 @@
     });
   }
 
+  // 生成缩略图并上传（原图 path + .t.jpg）
+  function makeThumbBlob(blob, maxEdge, quality) {
+    return new Promise(function (resolve) {
+      var url = URL.createObjectURL(blob);
+      var img = new Image();
+      img.onload = function () {
+        try {
+          var w = img.naturalWidth || 1, h = img.naturalHeight || 1;
+          var scale = Math.min(1, (maxEdge || 320) / Math.max(w, h));
+          var cv = document.createElement('canvas');
+          cv.width = Math.max(1, Math.round(w * scale));
+          cv.height = Math.max(1, Math.round(h * scale));
+          cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
+          cv.toBlob(function (b) { URL.revokeObjectURL(url); resolve(b); }, 'image/jpeg', quality || 0.8);
+        } catch (e) { URL.revokeObjectURL(url); resolve(null); }
+      };
+      img.onerror = function () { URL.revokeObjectURL(url); resolve(null); };
+      img.src = url;
+    });
+  }
+
+  async function uploadThumb(path, blob) {
+    try {
+      var tb = await makeThumbBlob(blob, 480, 0.8);
+      if (!tb) return false;
+      var r = await sb.storage.from(BUCKET).upload(thumbPath(path), tb, { contentType: 'image/jpeg', upsert: true });
+      return !r.error;
+    } catch (e) { return false; }
+  }
+
+  // 老照片补缩略图：管理员登录后台静默执行一次，之后列表就是秒开
+  var THUMB_MISS = 'jnyx_thumb_miss';
+  var backfilling = false;
+  function missList() { try { return JSON.parse(localStorage.getItem(THUMB_MISS) || '[]'); } catch (e) { return []; } }
+  function pushMiss(arr) { try { localStorage.setItem(THUMB_MISS, JSON.stringify(arr.slice(-300))); } catch (e) { } }
+
+  async function backfillThumbs() {
+    if (backfilling || !state.profile || state.profile.role !== 'admin') return;
+    var miss = missList(), todo = [];
+    Object.keys(state.photos).forEach(function (mid) {
+      state.photos[mid].forEach(function (p) {
+        if (isVideoPath(p.path)) return;
+        if (state.urls[thumbPath(p.path)]) return;
+        if (miss.indexOf(p.path) > -1) return;
+        todo.push(p.path);
+      });
+    });
+    if (!todo.length) return;
+    backfilling = true;
+    var list = todo.slice(0, 80), failed = [], ok = 0;
+    for (var i = 0; i < list.length; i++) {
+      var p = list[i];
+      try {
+        var src = state.urls[p];
+        if (!src) throw new Error('no url');
+        var r = await fetch(src, { signal: AbortSignal.timeout(25000) });
+        if (!r.ok) throw new Error('http ' + r.status);
+        var blob = await r.blob();
+        if (!(await uploadThumb(p, blob))) throw new Error('upload');
+        ok++;
+      } catch (e) { failed.push(p); }
+    }
+    backfilling = false;
+    if (failed.length) pushMiss(missList().concat(failed));
+    if (ok) {
+      await ensureSigned(allPaths());
+      renderList();
+      toast('已为 ' + ok + ' 张照片生成缩略图，加载更快了', 'ok');
+    }
+  }
+
   async function saveForm(e) {
     e.preventDefault();
     var payload = collectForm();
@@ -879,7 +971,10 @@
       var up = await sb.storage.from(BUCKET).upload(path, blob, { contentType: blob.type || f.type, upsert: false });
       if (up.error) { toast('上传失败：' + up.error.message, 'err'); failed++; continue; }
       var ins = await sb.from('model_photos').insert({ model_id: mid, path: path, sort: base + i });
-      if (!ins.error) saved++; else failed++;
+      if (!ins.error) {
+        saved++;
+        if (!isVid) await uploadThumb(path, blob);
+      } else failed++;
     }
     // 上传体检报告
     if (state.reportFile) {
@@ -1254,7 +1349,11 @@
     filtered: filtered,
     openDetail: openDetail,
     exportPdf: exportPdf,
-    exportCsv: exportCsv
+    exportCsv: exportCsv,
+    backfill: backfillThumbs,
+    uploadThumb: uploadThumb,
+    makeThumbBlob: makeThumbBlob,
+    sb: sb
   };
 
   bind();
